@@ -1,0 +1,25 @@
+# Dependencies & virtual envs
+node_modules/
+frontend/node_modules/
+backend/.venv/
+.venv/
+
+# Build outputs
+dist/
+frontend/dist/
+
+# Environment & secrets
+.env
+.env.local
+frontend/.env
+backend/.env
+
+# Runtime artifacts & caches
+__pycache__/
+*.py[cod]
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/history.json
+.DS_Store
+Thumbs.db
+.vercel/
