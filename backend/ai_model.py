@@ -17,11 +17,16 @@ No hardcoded answers, random outputs, or fabricated bounding boxes.
 
 from __future__ import annotations
 
+import base64
 import inspect
+import io
+import json
 import logging
 import os
 import threading
 import time
+import urllib.error
+import urllib.request
 from typing import Any
 
 from PIL import Image
@@ -80,12 +85,47 @@ def _describe_architecture(model_id: str) -> dict[str, str]:
             "text_encoder": "BERT-style Question Encoder",
             "fusion_mechanism": "Image-Grounded Cross-Attention Encoder-Decoder",
         }
+    if "gemini" in mid:
+        return {
+            "family": "Gemini Multimodal Vision",
+            "vision_encoder": "Native Multimodal Vision Patch Encoder (Cloud API)",
+            "text_encoder": "Gemini Transformer Text Encoder (Cloud API)",
+            "fusion_mechanism": "Unified Native Multimodal Cross-Attention",
+        }
+    if "openrouter" in mid:
+        return {
+            "family": "OpenRouter Vision-Language API",
+            "vision_encoder": "Provider Native Vision Encoder (Cloud API)",
+            "text_encoder": "Provider Native Language Transformer (Cloud API)",
+            "fusion_mechanism": "Multimodal Vision-Language Fusion (Cloud API)",
+        }
     return {
         "family": "Multimodal VLM",
         "vision_encoder": "Pretrained Vision Transformer (model native)",
         "text_encoder": "Pretrained Language Transformer (model native)",
         "fusion_mechanism": "Native Pretrained Vision-Language Alignment",
     }
+
+
+def _resolve_inference_mode() -> tuple[str, str]:
+    """Return (mode, cloud_provider) where mode is 'local' or 'cloud'."""
+    requested = os.getenv("SATQUERY_INFERENCE_MODE", "auto").strip().lower()
+    explicit_provider = os.getenv("SATQUERY_CLOUD_PROVIDER", "gemini").strip().lower()
+    has_gemini = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    has_openrouter = bool(os.getenv("OPENROUTER_API_KEY", "").strip())
+
+    if requested == "cloud":
+        if explicit_provider == "openrouter" or (not has_gemini and has_openrouter):
+            return "cloud", "openrouter"
+        return "cloud", "gemini"
+    if requested == "local":
+        return "local", ""
+    # auto: prefer cloud if an API key is explicitly provided
+    if has_gemini:
+        return "cloud", "gemini"
+    if has_openrouter:
+        return "cloud", "openrouter"
+    return "local", ""
 
 
 def _select_device_and_dtype() -> tuple[str, Any]:
@@ -102,26 +142,63 @@ def _select_device_and_dtype() -> tuple[str, Any]:
 
 
 class SatQueryVLMManager:
-    """Thread-safe lazy loader and inference engine for pretrained Vision-Language Models."""
+    """Thread-safe VLM engine supporting local PyTorch models and lightweight cloud Vision APIs."""
 
     def __init__(self, model_id: str | None = None) -> None:
-        self.model_id = (model_id or os.getenv("SATQUERY_MODEL_ID") or DEFAULT_VLM_ID).strip()
-        self.architecture = _describe_architecture(self.model_id)
-        self.status: str = "not_loaded"  # not_loaded | loading | ready | error
-        self.error: str | None = None
-        self.device: str = "cpu"
-        self.dtype_name: str = "float32"
-        self.load_time_sec: float | None = None
+        self.mode, self.cloud_provider = _resolve_inference_mode()
+        if self.mode == "cloud":
+            default_cloud_model = (
+                "gemini-2.5-flash"
+                if self.cloud_provider == "gemini"
+                else "google/gemma-3-12b-it:free"
+            )
+            self.model_id = (
+                model_id or os.getenv("SATQUERY_CLOUD_MODEL") or default_cloud_model
+            ).strip()
+            self.device = f"cloud:{self.cloud_provider}"
+            self.dtype_name = "api"
+            api_key = self._get_cloud_api_key()
+            self.status = "ready" if api_key else "error"
+            self.error = (
+                None
+                if api_key
+                else (
+                    f"Missing {'GEMINI_API_KEY' if self.cloud_provider == 'gemini' else 'OPENROUTER_API_KEY'}. "
+                    "Add it in your Render Environment Variables to enable real AI answers."
+                )
+            )
+        else:
+            self.model_id = (model_id or os.getenv("SATQUERY_MODEL_ID") or DEFAULT_VLM_ID).strip()
+            self.status = "not_loaded"  # not_loaded | loading | ready | error
+            self.error = None
+            self.device = "cpu"
+            self.dtype_name = "float32"
+
+        self.architecture = _describe_architecture(
+            f"{self.cloud_provider}:{self.model_id}" if self.mode == "cloud" else self.model_id
+        )
+        self.load_time_sec: float | None = 0.0 if self.mode == "cloud" else None
 
         self._model = None
         self._processor = None
-        self._is_blip_vqa: bool = "blip" in self.model_id.lower() and "vqa" in self.model_id.lower()
+        self._is_blip_vqa: bool = (
+            self.mode == "local"
+            and "blip" in self.model_id.lower()
+            and "vqa" in self.model_id.lower()
+        )
         self._lock = threading.Lock()
         self._infer_lock = threading.Lock()
+
+    def _get_cloud_api_key(self) -> str:
+        if self.cloud_provider == "openrouter":
+            return os.getenv("OPENROUTER_API_KEY", "").strip()
+        return os.getenv("GEMINI_API_KEY", "").strip()
 
     def get_info(self) -> dict[str, Any]:
         return {
             "model_id": self.model_id,
+            "mode": self.mode,
+            "cloud_provider": self.cloud_provider or None,
             "status": self.status,
             "ready": self.status == "ready",
             "device": self.device,
@@ -133,6 +210,23 @@ class SatQueryVLMManager:
         }
 
     def load(self) -> None:
+        if self.mode == "cloud":
+            api_key = self._get_cloud_api_key()
+            if not api_key:
+                key_name = (
+                    "OPENROUTER_API_KEY"
+                    if self.cloud_provider == "openrouter"
+                    else "GEMINI_API_KEY"
+                )
+                self.status = "error"
+                self.error = (
+                    f"Missing {key_name} environment variable. "
+                    "Set it in Render Dashboard -> Environment and redeploy."
+                )
+                raise RuntimeError(self.error)
+            self.status = "ready"
+            self.error = None
+            return
         if self.status == "ready" and self._model is not None:
             return
         with self._lock:
@@ -232,6 +326,199 @@ class SatQueryVLMManager:
             level = "low"
         return score, level
 
+    def _encode_image_jpeg_b64(self, image: Image.Image) -> str:
+        buf = io.BytesIO()
+        image.convert("RGB").save(buf, format="JPEG", quality=88)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def _answer_gemini(
+        self,
+        prepared_img: Image.Image,
+        question: str,
+        history: list[dict[str, str]],
+        max_new_tokens: int,
+    ) -> str:
+        api_key = self._get_cloud_api_key()
+        if not api_key:
+            raise RuntimeError(
+                "Missing GEMINI_API_KEY. Add it in Render Dashboard -> Environment and redeploy."
+            )
+
+        img_b64 = self._encode_image_jpeg_b64(prepared_img)
+        contents: list[dict[str, Any]] = []
+        recent = history[-8:]
+        image_attached = False
+
+        for msg in recent:
+            role = "model" if msg.get("role") == "assistant" else "user"
+            text = (msg.get("content") or "").strip()
+            if not text:
+                continue
+            parts: list[dict[str, Any]] = []
+            if role == "user" and not image_attached:
+                parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img_b64}})
+                image_attached = True
+            parts.append({"text": text})
+            contents.append({"role": role, "parts": parts})
+
+        final_parts: list[dict[str, Any]] = []
+        if not image_attached:
+            final_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img_b64}})
+        final_parts.append({"text": question})
+        contents.append({"role": "user", "parts": final_parts})
+
+        payload = {
+            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "contents": contents,
+            "generationConfig": {
+                "temperature": 0.2,
+                "maxOutputTokens": max_new_tokens,
+            },
+        }
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model_id}:generateContent?key={api_key}"
+        )
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"Gemini Vision API error ({exc.code}): {body[:280]}") from exc
+        except Exception as exc:
+            raise RuntimeError(f"Failed to contact Gemini Vision API: {exc}") from exc
+
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise RuntimeError("Gemini Vision API returned no answer candidates.")
+        parts = candidates[0].get("content", {}).get("parts") or []
+        return " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
+
+    def _answer_openrouter(
+        self,
+        prepared_img: Image.Image,
+        question: str,
+        history: list[dict[str, str]],
+        max_new_tokens: int,
+    ) -> str:
+        api_key = self._get_cloud_api_key()
+        if not api_key:
+            raise RuntimeError(
+                "Missing OPENROUTER_API_KEY. Add it in Render Dashboard -> Environment and redeploy."
+            )
+
+        img_b64 = self._encode_image_jpeg_b64(prepared_img)
+        data_url = f"data:image/jpeg;base64,{img_b64}"
+        messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        recent = history[-8:]
+        image_attached = False
+
+        for msg in recent:
+            role = msg.get("role", "user")
+            text = (msg.get("content") or "").strip()
+            if not text:
+                continue
+            if role == "user" and not image_attached:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": text},
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                        ],
+                    }
+                )
+                image_attached = True
+            else:
+                messages.append({"role": role, "content": text})
+
+        if not image_attached:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": question},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            )
+        else:
+            messages.append({"role": "user", "content": question})
+
+        payload = {
+            "model": self.model_id,
+            "messages": messages,
+            "max_tokens": max_new_tokens,
+            "temperature": 0.2,
+        }
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"OpenRouter Vision API error ({exc.code}): {body[:280]}") from exc
+        except Exception as exc:
+            raise RuntimeError(f"Failed to contact OpenRouter Vision API: {exc}") from exc
+
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError("OpenRouter Vision API returned no answer choices.")
+        return str(choices[0].get("message", {}).get("content", "")).strip()
+
+    def _answer_cloud(
+        self,
+        image: Image.Image,
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        max_new_tokens: int = 256,
+    ) -> dict[str, Any]:
+        prepared_img = preprocess_for_vlm(image, max_side=1024)
+        t0 = time.perf_counter()
+        if self.cloud_provider == "openrouter":
+            raw_text = self._answer_openrouter(prepared_img, question, history or [], max_new_tokens)
+        else:
+            raw_text = self._answer_gemini(prepared_img, question, history or [], max_new_tokens)
+        elapsed = round(time.perf_counter() - t0, 2)
+        cleaned = self._clean_answer(raw_text)
+        if not cleaned:
+            cleaned = (
+                "The Vision-Language model did not return a clear answer for this query. "
+                "Try rephrasing your question or uploading a clearer satellite image."
+            )
+        return {
+            "answer": cleaned,
+            # Cloud REST APIs do not expose raw generation logits; never fabricate a percentage
+            "confidence_score": None,
+            "confidence_level": "unknown",
+            "processing_time_sec": elapsed,
+            "preprocessed_size": list(prepared_img.size),
+            "pipeline_trace": {
+                "image_encoder": self.architecture["vision_encoder"],
+                "text_encoder": self.architecture["text_encoder"],
+                "vision_language_matching": self.architecture["fusion_mechanism"],
+                "details": (
+                    f"Cloud multimodal inference via {self.cloud_provider} ({self.model_id}) "
+                    f"on {prepared_img.size[0]}x{prepared_img.size[1]}px satellite image"
+                ),
+                "turns_used": len(history or []) + 1,
+            },
+        }
+
     def answer_question(
         self,
         image: Image.Image,
@@ -239,7 +526,15 @@ class SatQueryVLMManager:
         history: list[dict[str, str]] | None = None,
         max_new_tokens: int = 192,
     ) -> dict[str, Any]:
-        """Run genuine multimodal inference using the loaded VLM."""
+        """Run genuine multimodal inference using either the cloud VLM API or local PyTorch VLM."""
+        if self.mode == "cloud":
+            return self._answer_cloud(
+                image=image,
+                question=question,
+                history=history,
+                max_new_tokens=max(max_new_tokens, 256),
+            )
+
         if self.status != "ready":
             self.load()
 
@@ -441,6 +736,15 @@ class ZeroShotObjectDetector:
                 ).to(self.device)
                 self._model.eval()
                 self.status = "ready"
+            except ImportError as exc:
+                self.status = "error"
+                self.error = (
+                    "Optional Grounding DINO object detection requires local PyTorch/Transformers "
+                    "(not included in lightweight Render Free mode). Use OpenCV Spectral Masks here "
+                    "or run the full backend locally for ML bounding boxes."
+                )
+                logger.warning(self.error)
+                raise RuntimeError(self.error) from exc
             except Exception as exc:
                 self.status = "error"
                 self.error = f"Failed to load object detector '{self.model_id}': {exc}"

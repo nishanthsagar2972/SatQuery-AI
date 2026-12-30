@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: satquery-ai-backend
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements-lite.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: SATQUERY_INFERENCE_MODE
+        value: cloud
+      - key: SATQUERY_CLOUD_PROVIDER
+        value: gemini
+      - key: SATQUERY_CLOUD_MODEL
+        value: gemini-2.5-flash
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SATQUERY_MAX_UPLOAD_MB
+        value: 15
